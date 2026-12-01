@@ -192,12 +192,27 @@ const IN_MOVES2 = new Uint8Array(18);
 for (const m of MOVES2) IN_MOVES2[m] = 1;
 
 /** The moves allowed after a move of face f (no face twice running, opposite faces only in the order U D, R L, F B). */
-const NEXT1 = Array.from({ length: 7 }, (_, last) => {
-  const out = [];
-  for (let face = 0; face < 6; face++) if (last === 6 || (face !== last && face !== last - 3)) for (let p = 0; p < 3; p++) out.push(face * 3 + p);
-  return Int8Array.from(out);
-});
-const NEXT2 = Array.from({ length: 7 }, (_, last) => Int8Array.from(MOVES2.filter((m) => last === 6 || (((m / 3) | 0) !== last && ((m / 3) | 0) !== last - 3))));
+let NEXT1 = buildNext1([0, 1, 2, 3, 4, 5], [0, 1, 2]);
+let NEXT2 = buildNext2([0, 1, 2, 3, 4, 5], [0, 1, 2]);
+function buildNext1(faceOrder, powOrder) {
+  return Array.from({ length: 7 }, (_, last) => {
+    const out = [];
+    for (const face of faceOrder) if (last === 6 || (face !== last && face !== last - 3)) for (const p of powOrder) out.push(face * 3 + p);
+    return Int8Array.from(out);
+  });
+}
+function buildNext2(faceOrder, powOrder) {
+  return Array.from({ length: 7 }, (_, last) => Int8Array.from(MOVES2.filter((m) => last === 6 || (((m / 3) | 0) !== last && ((m / 3) | 0) !== last - 3)).sort((a, b) => {
+    const fa = faceOrder.indexOf((a / 3) | 0), fb = faceOrder.indexOf((b / 3) | 0);
+    if (fa !== fb) return fa - fb;
+    return powOrder.indexOf(a % 3) - powOrder.indexOf(b % 3);
+  })));
+}
+/** Change the order moves are tried (face order, power order). Deterministic. */
+export function setMoveOrder(faceOrder, powOrder) {
+  NEXT1 = buildNext1(faceOrder, powOrder);
+  NEXT2 = buildNext2(faceOrder, powOrder);
+}
 
 const T = {};
 
@@ -388,4 +403,120 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
 
   for (let d1 = 0; d1 < bestLen && !stop; d1++) phase1(0, d1, flip0, twist0, slice0, 6);
   return { moves: best, nodes: Math.min(spent, nodes) };
+}
+
+// ---------------------------------------------------------------- two-stage solve (solver3)
+//
+// Same two-phase search as solve(), but decoupled: stage A enumerates phase-1
+// solutions and records each G1 state with its phase-2 lower bound (cheap);
+// stage B runs the full phase-2 IDA* only on the most promising candidates,
+// ranked by (d1 + d2min). The interleaved solve() spends most of its node
+// budget on phase-2 for the first phase-1 solutions it happens to find;
+// two-stage spends it where the lower bound says a short total is possible.
+
+export function solve2(cube, { maxLength = 22, nodes = Infinity, stageAfrac = 0.35, maxCand = 400 } = {}) {
+  initTables();
+  const flip0 = COORD.flip.get(cube);
+  const twist0 = COORD.twist.get(cube);
+  const frtobr0 = COORD.FRtoBR.get(cube);
+  const slice0 = (frtobr0 / 24) | 0;
+  const parity0 = cornerParity(cube);
+  const urftodlf0 = COORD.URFtoDLF.get(cube);
+  const urtoul0 = COORD.URtoUL.get(cube);
+  const ubtodf0 = COORD.UBtoDF.get(cube);
+
+  const path = new Int8Array(64);
+  let best = null;
+  let bestLen = maxLength + 1;
+  let spent = 0;
+  let stop = false;
+  const nodesA = Math.floor(nodes * stageAfrac);
+
+  const dist1 = (flip, twist, slice) => Math.max(T.sliceFlip[N_SLICE1 * flip + slice], T.sliceTwist[N_SLICE1 * twist + slice]);
+  const dist2 = (urtodf, urftodlf, frtobr, parity) =>
+    Math.max(T.sliceURtoDFParity[(N_SLICE2 * urtodf + frtobr) * 2 + parity], T.sliceURFtoDLFParity[(N_SLICE2 * urftodlf + frtobr) * 2 + parity]);
+
+  function phase2(depth, togo, urtodf, urftodlf, frtobr, parity, last) {
+    if (++spent > nodes) {
+      stop = true;
+      return false;
+    }
+    if (togo === 0) return dist2(urtodf, urftodlf, frtobr, parity) === 0;
+    if (dist2(urtodf, urftodlf, frtobr, parity) > togo) return false;
+    const next = NEXT2[last];
+    for (let k = 0; k < next.length; k++) {
+      const m = next[k];
+      path[depth] = m;
+      if (phase2(depth + 1, togo - 1, T.URtoDF[urtodf * 18 + m], T.URFtoDLF[urftodlf * 18 + m], T.FRtoBR[frtobr * 18 + m], PARITY_MOVE[parity][m], (m / 3) | 0)) return true;
+      if (stop) return false;
+    }
+    return false;
+  }
+
+  // Stage A: collect phase-1 candidates (G1 states) with their d2 lower bound.
+  const candidates = [];
+  function collectPhase1(depth, togo, flip, twist, slice, last) {
+    if (++spent > nodesA) {
+      stop = true;
+      return;
+    }
+    if (togo === 0) {
+      if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) {
+        let urftodlf = urftodlf0;
+        let frtobr = frtobr0;
+        let parity = parity0;
+        let urtoul = urtoul0;
+        let ubtodf = ubtodf0;
+        for (let i = 0; i < depth; i++) {
+          const m = path[i];
+          urftodlf = T.URFtoDLF[urftodlf * 18 + m];
+          frtobr = T.FRtoBR[frtobr * 18 + m];
+          parity = PARITY_MOVE[parity][m];
+          urtoul = T.URtoUL[urtoul * 18 + m];
+          ubtodf = T.UBtoDF[ubtodf * 18 + m];
+        }
+        const urtodf = T.merge[urtoul * 336 + ubtodf];
+        const d2min = dist2(urtodf, urftodlf, frtobr, parity);
+        if (depth + d2min < bestLen) {
+          candidates.push({ d1: depth, moves: Array.from(path.subarray(0, depth)), urtodf, urftodlf, frtobr, parity, d2min });
+        }
+      }
+      return;
+    }
+    if (dist1(flip, twist, slice) > togo) return;
+    const next = NEXT1[last];
+    for (let k = 0; k < next.length; k++) {
+      const m = next[k];
+      path[depth] = m;
+      collectPhase1(depth + 1, togo - 1, T.flip[flip * 18 + m], T.twist[twist * 18 + m], (T.FRtoBR[slice * 24 * 18 + m] / 24) | 0, (m / 3) | 0);
+      if (stop || candidates.length >= maxCand) return;
+    }
+  }
+  // Enumerate d1 upward. Stop a level early once d1 alone exceeds the best
+  // lower bound seen (deeper d1 cannot beat it), or the stage-A budget ends.
+  let minLower = bestLen;
+  for (let d1 = 0; d1 < bestLen && !stop; d1++) {
+    if (d1 > minLower) break;
+    collectPhase1(0, d1, flip0, twist0, slice0, 6);
+    for (const c of candidates) if (c.d1 + c.d2min < minLower) minLower = c.d1 + c.d2min;
+    if (candidates.length >= maxCand) break;
+  }
+
+  // Stage B: phase-2 on candidates ranked by (d1 + d2min).
+  stop = false;
+  candidates.sort((a, b) => (a.d1 + a.d2min) - (b.d1 + b.d2min));
+  for (const cand of candidates) {
+    if (spent >= nodes || stop) break;
+    if (cand.d1 + cand.d2min >= bestLen) break;
+    const last = cand.d1 === 0 ? 6 : (cand.moves[cand.d1 - 1] / 3) | 0;
+    for (let d2 = cand.d2min; cand.d1 + d2 < bestLen; d2++) {
+      if (phase2(cand.d1, d2, cand.urtodf, cand.urftodlf, cand.frtobr, cand.parity, last)) {
+        best = [...cand.moves, ...Array.from(path.subarray(cand.d1, cand.d1 + d2))];
+        bestLen = cand.d1 + d2;
+        break;
+      }
+      if (stop) break;
+    }
+  }
+  return { moves: best, nodes: Math.min(spent, nodes), ncand: candidates.length };
 }
